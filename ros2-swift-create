@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Create a ROS 2 package with Swift nodes (like `ros2 pkg create`)."""
+
+import argparse
+import getpass
+import re
+import subprocess
+import sys
+from pathlib import Path
+from xml.sax.saxutils import escape, quoteattr
+
+LICENSE_DIR = Path(__file__).resolve().parent / 'licenses'
+
+# Always needed: the C API the Swift code talks to, plus the example message.
+BASE_DEPENDENCIES = ['rcl', 'rcutils', 'rosidl_runtime_c', 'std_msgs']
+MESSAGE_SUFFIXES = ('_msgs', '_srvs', '_interfaces')
+# Names that the Swift compiler or the generated package already uses.
+RESERVED_NAMES = {'main', 'swift', 'swift_nodes'}
+
+PACKAGE_XML = '''\
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>@PKG@</name>
+  <version>0.0.0</version>
+  <description>@DESCRIPTION@</description>
+  <maintainer email=@EMAIL@>@MAINTAINER@</maintainer>
+  <license>@LICENSE@</license>
+
+  <buildtool_depend>ament_cmake</buildtool_depend>
+
+@DEPENDS@
+
+  <export>
+    <build_type>ament_cmake</build_type>
+  </export>
+</package>
+'''
+
+CMAKELISTS = '''\
+cmake_minimum_required(VERSION 3.20)
+project(@PKG@ C)
+
+find_package(ament_cmake REQUIRED)
+find_program(SWIFT_EXECUTABLE swift REQUIRED)
+
+# Swift executables (one per executableTarget in swift/Package.swift)
+set(SWIFT_NODES@NODES@)
+
+# Pass the headers and libraries of every sourced ROS workspace to Swift
+if(NOT DEFINED ENV{AMENT_PREFIX_PATH})
+  message(FATAL_ERROR "ROS 2 is not sourced, run: source /opt/ros/<distro>/setup.bash")
+endif()
+string(REPLACE ":" ";" ROS_PREFIXES "$ENV{AMENT_PREFIX_PATH}")
+set(SWIFT_FLAGS "")
+foreach(prefix ${ROS_PREFIXES})
+  file(GLOB include_dirs LIST_DIRECTORIES true "${prefix}/include/*")
+  foreach(dir ${include_dirs})
+    if(IS_DIRECTORY "${dir}")
+      list(APPEND SWIFT_FLAGS -Xcc "-I${dir}")
+    endif()
+  endforeach()
+  if(IS_DIRECTORY "${prefix}/lib")
+    list(APPEND SWIFT_FLAGS
+      -Xlinker "-L${prefix}/lib"
+      -Xlinker -rpath -Xlinker "${prefix}/lib")
+  endif()
+endforeach()
+
+set(SWIFT_PACKAGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/swift")
+set(SWIFT_SCRATCH_DIR "${CMAKE_CURRENT_BINARY_DIR}/swift-build")
+
+file(GLOB_RECURSE SWIFT_SOURCES CONFIGURE_DEPENDS
+  "${SWIFT_PACKAGE_DIR}/Package.swift"
+  "${SWIFT_PACKAGE_DIR}/Sources/*")
+
+add_custom_command(
+  OUTPUT "${SWIFT_SCRATCH_DIR}/.stamp"
+  COMMAND "${SWIFT_EXECUTABLE}" build -c release
+          --package-path "${SWIFT_PACKAGE_DIR}"
+          --scratch-path "${SWIFT_SCRATCH_DIR}"
+          ${SWIFT_FLAGS}
+  COMMAND ${CMAKE_COMMAND} -E touch "${SWIFT_SCRATCH_DIR}/.stamp"
+  DEPENDS ${SWIFT_SOURCES}
+  COMMENT "Building Swift package"
+  VERBATIM)
+add_custom_target(swift_nodes ALL DEPENDS "${SWIFT_SCRATCH_DIR}/.stamp")
+
+foreach(node ${SWIFT_NODES})
+  install(PROGRAMS "${SWIFT_SCRATCH_DIR}/release/${node}"
+    DESTINATION lib/${PROJECT_NAME})
+endforeach()
+
+ament_package()
+'''
+
+PACKAGE_SWIFT = '''\
+// swift-tools-version:6.0
+import PackageDescription
+
+let package = Package(
+    name: "@PKG@",
+    targets: [
+        // C bridge to ROS 2's rcl API and the message types we use
+        .systemLibrary(name: "CRcl", path: "Sources/CRcl"),
+@TARGETS@
+    ],
+    swiftLanguageModes: [.v5]
+)
+'''
+
+MODULEMAP = '''\
+module CRcl [system] {
+    header "shim.h"
+@LINKS@
+    export *
+}
+'''
+
+SHIM_H = '''\
+#pragma once
+
+#include <rcl/rcl.h>
+#include <rcutils/allocator.h>
+#include <rosidl_runtime_c/string_functions.h>
+
+// Messages used by the Swift nodes: add more here, for example
+//   #include <sensor_msgs/msg/imu.h>
+// A new message package also needs <depend> in package.xml and
+// two link lines in module.modulemap.
+#include <std_msgs/msg/string.h>
+'''
+
+NODE_SWIFT = '''\
+import CRcl
+import Foundation
+@IMPORT@
+func check(_ rc: rcl_ret_t, _ what: String) {
+    if rc != 0 {
+        fatalError("\\(what) failed (rcl_ret_t \\(rc))")
+    }
+}
+
+// Stop cleanly on Ctrl+C
+var running = true
+signal(SIGINT) { _ in running = false }
+signal(SIGTERM) { _ in running = false }
+
+// Context (passes --ros-args on, so remapping works)
+var context = rcl_get_zero_initialized_context()
+var initOptions = rcl_get_zero_initialized_init_options()
+check(rcl_init_options_init(&initOptions, rcutils_get_default_allocator()), "rcl_init_options_init")
+let arguments = CommandLine.arguments.map { UnsafePointer(strdup($0)) }
+check(rcl_init(Int32(arguments.count), arguments, &initOptions, &context), "rcl_init")
+
+// Node
+var node = rcl_get_zero_initialized_node()
+var nodeOptions = rcl_node_get_default_options()
+check(rcl_node_init(&node, "@NODE@", "", &context, &nodeOptions), "rcl_node_init")
+
+// Publisher on chatter (std_msgs/String)
+var publisher = rcl_get_zero_initialized_publisher()
+var publisherOptions = rcl_publisher_get_default_options()
+let typeSupport = rosidl_typesupport_c__get_message_type_support_handle__std_msgs__msg__String()
+check(rcl_publisher_init(&publisher, &node, typeSupport, "chatter", &publisherOptions), "rcl_publisher_init")
+
+var msg = std_msgs__msg__String()
+_ = std_msgs__msg__String__init(&msg)
+
+setvbuf(stdout, nil, _IOLBF, 0)
+var count = 0
+while running {
+    let text = "@GREETING@ #\\(count)"
+    _ = rosidl_runtime_c__String__assign(&msg.data, text)
+    check(rcl_publish(&publisher, &msg, nil), "rcl_publish")
+    print(text)
+    count += 1
+    Thread.sleep(forTimeInterval: 1.0)
+}
+
+// Cleanup
+std_msgs__msg__String__fini(&msg)
+_ = rcl_publisher_fini(&publisher, &node)
+_ = rcl_node_fini(&node)
+_ = rcl_shutdown(&context)
+_ = rcl_context_fini(&context)
+_ = rcl_init_options_fini(&initOptions)
+'''
+
+LIBRARY_SWIFT = '''\
+public func greeting() -> String {
+    "Hi from @LIB@"
+}
+'''
+
+# Editor support: /opt/ros_include is the merged header folder of the dev image.
+SOURCEKIT_CONFIG = '''\
+{
+  "swiftPM": {
+    "swiftCompilerFlags": ["-Xcc", "-I/opt/ros_include"],
+    "cCompilerFlags": ["-I/opt/ros_include"]
+  }
+}
+'''
+
+
+def render(template, **values):
+    return re.sub(r'@([A-Z]+)@', lambda m: values[m.group(1)], template)
+
+
+def git_email():
+    try:
+        result = subprocess.run(['git', 'config', 'user.email'],
+                                capture_output=True, text=True)
+    except FileNotFoundError:
+        return ''
+    return result.stdout.strip()
+
+
+def identifier(value):
+    if not re.fullmatch(r'[a-z][a-z0-9_]*', value) or value in RESERVED_NAMES:
+        raise argparse.ArgumentTypeError(
+            f"'{value}' is not usable: take lowercase letters, digits and _, "
+            f"starting with a letter (not {', '.join(sorted(RESERVED_NAMES))})")
+    return value
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        prog='ros2-swift-create', description='Create a new ROS 2 package with Swift nodes')
+    parser.add_argument('package_name', type=identifier, help='The package name')
+    parser.add_argument('--description', default='TODO: Package description',
+                        help='The description given in the package.xml')
+    parser.add_argument('--license', default='TODO: License declaration',
+                        help="The license of this package (pass '?' to list the ones "
+                             'that also create a LICENSE file)')
+    parser.add_argument('--destination-directory', type=Path, default=Path('.'),
+                        help='Directory where to create the package directory')
+    parser.add_argument('--dependencies', nargs='+', default=[], type=identifier,
+                        help='list of dependencies; message packages are also linked')
+    parser.add_argument('--maintainer-email',
+                        help='email address of the maintainer (default: from git config)')
+    parser.add_argument('--maintainer-name', default=getpass.getuser(),
+                        help='name of the maintainer of this package')
+    parser.add_argument('--node-name', type=identifier,
+                        help='name of the node (default: <package_name>_node, '
+                             'unless only a library is asked for)')
+    parser.add_argument('--library-name', type=identifier,
+                        help='name of a Swift library used inside this package')
+    # `--license ?` must work without a package name, as a plain listing
+    if '--license=?' in sys.argv or any(
+            a == '--license' and b == '?' for a, b in zip(sys.argv, sys.argv[1:])):
+        print('Supported licenses:\n' + '\n'.join(supported_licenses()))
+        sys.exit(0)
+    return parser.parse_args()
+
+
+def supported_licenses():
+    return sorted(path.name for path in LICENSE_DIR.glob('*'))
+
+
+def package_files(args, node, library):
+    package = args.package_name
+    dependencies = list(dict.fromkeys(BASE_DEPENDENCIES + args.dependencies))
+    email = args.maintainer_email or git_email() or f'{args.maintainer_name}@todo.todo'
+
+    links = ['rcl', 'rcutils', 'rmw', 'rosidl_runtime_c']
+    for dependency in dependencies:
+        if dependency.endswith(MESSAGE_SUFFIXES):
+            links += [f'{dependency}__rosidl_generator_c', f'{dependency}__rosidl_typesupport_c']
+
+    targets = []
+    if library:
+        targets.append(f'        .target(name: "{library}"),')
+    if node:
+        uses = '"CRcl"' + (f', "{library}"' if library else '')
+        targets.append(f'        .executableTarget(name: "{node}", dependencies: [{uses}]),')
+
+    files = {
+        'package.xml': render(
+            PACKAGE_XML, PKG=package, DESCRIPTION=escape(args.description),
+            EMAIL=quoteattr(email), MAINTAINER=escape(args.maintainer_name),
+            LICENSE=escape(args.license),
+            DEPENDS='\n'.join(f'  <depend>{d}</depend>' for d in dependencies)),
+        'CMakeLists.txt': render(CMAKELISTS, PKG=package, NODES=f' {node}' if node else ''),
+        '.gitignore': '.build/\n',
+        'swift/Package.swift': render(PACKAGE_SWIFT, PKG=package, TARGETS='\n'.join(targets)),
+        'swift/.sourcekit-lsp/config.json': SOURCEKIT_CONFIG,
+        'swift/Sources/CRcl/shim.h': SHIM_H,
+        'swift/Sources/CRcl/module.modulemap': render(
+            MODULEMAP, LINKS='\n'.join(f'    link "{name}"' for name in links)),
+    }
+    if library:
+        files[f'swift/Sources/{library}/{library}.swift'] = render(LIBRARY_SWIFT, LIB=library)
+    if node:
+        files[f'swift/Sources/{node}/main.swift'] = render(
+            NODE_SWIFT, NODE=node,
+            IMPORT=f'import {library}\n' if library else '',
+            GREETING='\\(greeting())' if library else f'Hi from {package}')
+    if args.license in supported_licenses():
+        files['LICENSE'] = (LICENSE_DIR / args.license).read_text()
+    return files
+
+
+def main():
+    args = parse_args()
+    library = args.library_name
+    node = args.node_name
+    if not node and not library:
+        node = f'{args.package_name}_node'
+    if node and node == library:
+        node += '_node'
+        print(f'[WARNING] node and library can not share a name, renaming node to {node}',
+              file=sys.stderr)
+
+    root = args.destination_directory / args.package_name
+    if root.exists():
+        sys.exit(f'Aborted! The directory already exists: {root}')
+
+    print(f'creating Swift package {args.package_name} in {root.resolve()}')
+    for name, content in package_files(args, node, library).items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+        print(f'creating {root / name}')
+
+    if args.license not in supported_licenses():
+        print(f"\n[WARNING]: Unknown license '{args.license}'. It is set in package.xml, but no "
+              "LICENSE file was created.\nUse '--license ?' to list the supported ones.")
+    print(f'\nBuild:  colcon build --packages-select {args.package_name}')
+    if node:
+        print(f'Run:    source install/setup.bash && ros2 run {args.package_name} {node}')
+
+
+if __name__ == '__main__':
+    main()
