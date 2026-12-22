@@ -30,3 +30,7 @@ The Swift code calls ROS 2's C API (`rcl`) through a small bridge in `swift/Sour
 To use another message, add its header to `CRcl/shim.h`, for example `#include <sensor_msgs/msg/imu.h>`.
 
 A library made with `--library-name` can only be used inside its own package.
+
+## License
+
+Apache-2.0, see [LICENSE](LICENSE). The texts in `licenses/` are only copied into generated packages.
